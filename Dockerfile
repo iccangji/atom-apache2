@@ -1,84 +1,71 @@
-FROM php:7.4-fpm-alpine
+# =========================
+# 1. FRONTEND BUILD STAGE
+# =========================
+FROM node:18 AS node_builder
 
-ENV FOP_HOME=/usr/share/fop-2.1 \
-    COMPOSER_ALLOW_SUPERUSER=1 \
-    LD_PRELOAD=/usr/lib/preloadable_libiconv.so
+WORKDIR /app
+COPY . .
 
-RUN set -xe \
-    && apk add --no-cache --virtual .phpext-builddeps \
-      gettext-dev \
-      libxslt-dev \
-      zlib-dev \
-      libmemcached-dev \
-      libzip-dev \
-      oniguruma-dev \
-      autoconf \
-      build-base \
-      openldap-dev \
+RUN npm install
+RUN npm run build
+
+
+# =========================
+# 2. PHP APACHE RUNTIME
+# =========================
+FROM php:7.4-apache
+
+RUN apt-get update && apt-get install -y \
+    git unzip curl libzip-dev libicu-dev libonig-dev \
+    libxml2-dev libxslt1-dev libldap2-dev \
+    imagemagick ghostscript poppler-utils ffmpeg \
+    gosu \
     && docker-php-ext-install \
-      calendar \
-      gettext \
-      mbstring \
-      mysqli \
-      opcache \
-      pcntl \
-      pdo_mysql \
-      sockets \
-      xsl \
-      zip \
-      ldap \
-    && pecl install apcu pcov \
-    && curl -Ls https://github.com/websupport-sk/pecl-memcache/archive/NON_BLOCKING_IO_php7.tar.gz | tar xz -C / \
-    && cd /pecl-memcache-NON_BLOCKING_IO_php7 \
-    && phpize && ./configure && make && make install \
-    && cd / && rm -rf /pecl-memcache-NON_BLOCKING_IO_php7 \
-    && docker-php-ext-enable apcu memcache pcov \
-    && apk add --no-cache --virtual .phpext-rundeps \
-      gettext \
-      libxslt \
-      libmemcached-libs \
-      libzip \
-      openldap-dev \
-    && apk del .phpext-builddeps \
-    && pecl clear-cache \
-    && apk add --no-cache --virtual .atom-deps \
-      openjdk8-jre-base \
-      ffmpeg \
-      imagemagick \
-      ghostscript \
-      poppler-utils \
-      npm \
-      make \
-      bash \
-      gnu-libiconv \
-      fcgi \
-    && npm install -g "less@<4.0.0" \
-    && curl -Ls https://archive.apache.org/dist/xmlgraphics/fop/binaries/fop-2.1-bin.tar.gz | tar xz -C /usr/share \
-    && ln -sf /usr/share/fop-2.1/fop /usr/local/bin/fop \
-    && echo "extension=ldap.so" > /usr/local/etc/php/conf.d/docker-php-ext-ldap.ini
+        pdo_mysql \
+        mbstring \
+        zip \
+        intl \
+        xsl \
+        ldap \
+        opcache \
+        pcntl \
+        sockets
 
+RUN a2enmod rewrite
+
+# composer
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
 
-COPY composer.* /atom/build/
+WORKDIR /var/www/html
 
-RUN set -xe && composer install -d /atom/build
+# copy backend source
+COPY . .
 
-COPY package* /atom/build/
+# copy NODE 18 build result
+COPY --from=node_builder /app/node_modules ./node_modules
+COPY --from=node_builder /app /var/www/html
+COPY --from=node_builder /app/plugins ./plugins
 
-RUN set -xe && npm install --prefix /atom/build
+# install php deps
+RUN composer install --no-dev --optimize-autoloader
 
-COPY . /atom/src
+# symfony asset publish
+RUN php symfony plugin:publish-assets || true
 
-WORKDIR /atom/src
+# install acpu
+RUN pecl install apcu \
+    && docker-php-ext-enable apcu
+#install memcache
+RUN pecl channel-update pecl.php.net \
+    && pecl install memcache-4.0.5.2 \
+    && docker-php-ext-enable memcache
 
-RUN set -xe \
-    && mv /atom/build/vendor/composer vendor/ \
-    && mv /atom/build/node_modules . \
-    && make -C plugins/arDominionPlugin \
-    && make -C plugins/arArchivesCanadaPlugin \
-    && npm run build \
-    && rm -rf /atom/build
+RUN echo "memory_limit=2048M" > /usr/local/etc/php/conf.d/zz-memory.ini
 
-ENTRYPOINT ["docker/entrypoint.sh"]
+RUN chown -R www-data:www-data /var/www/html
 
-CMD ["fpm"]
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+ENTRYPOINT ["/entrypoint.sh"]
+
+CMD ["apache"]
